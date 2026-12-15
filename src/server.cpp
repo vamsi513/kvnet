@@ -113,10 +113,37 @@ bool handle_read(kvnet::Poller& poller, int fd, Conn& c, kvnet::Store& store) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    int port = argc > 1 ? std::atoi(argv[1]) : 7379;
-    int max_arg = argc > 2 ? std::atoi(argv[2]) : static_cast<int>(kDefaultMaxConns);
-    if (port <= 0 || port > 65535 || max_arg <= 0) {
-        std::fprintf(stderr, "usage: %s [port] [max-connections]\n", argv[0]);
+    int port = 7379;
+    int max_arg = static_cast<int>(kDefaultMaxConns);
+    long long max_keys_arg = 0;  // zero means no key limit and no eviction
+    int positional = 0;
+    bool bad_args = false;
+
+    for (int i = 1; i < argc && !bad_args; ++i) {
+        const char* a = argv[i];
+        if (std::strncmp(a, "--maxkeys=", 10) == 0) {
+            const char* v = a + 10;
+            char* end = nullptr;
+            errno = 0;
+            max_keys_arg = std::strtoll(v, &end, 10);
+            if (errno != 0 || end == v || *end != '\0' || max_keys_arg < 0) bad_args = true;
+        } else if (a[0] == '-') {
+            bad_args = true;  // an unknown flag, rather than a silently ignored one
+        } else if (positional == 0) {
+            port = std::atoi(a);
+            ++positional;
+        } else if (positional == 1) {
+            max_arg = std::atoi(a);
+            ++positional;
+        } else {
+            bad_args = true;
+        }
+    }
+
+    if (bad_args || port <= 0 || port > 65535 || max_arg <= 0) {
+        std::fprintf(stderr, "usage: %s [port] [max-connections] [--maxkeys=N]\n", argv[0]);
+        std::fprintf(stderr, "  --maxkeys=N  evict the least recently used key once N keys are\n");
+        std::fprintf(stderr, "               stored. 0, the default, means no limit.\n");
         return 2;
     }
     const std::size_t max_conns = static_cast<std::size_t>(max_arg);
@@ -145,7 +172,7 @@ int main(int argc, char** argv) {
 
     std::unordered_map<int, Conn> conns;
     bool accepting = true;
-    kvnet::Store store;
+    kvnet::Store store(static_cast<std::size_t>(max_keys_arg));
     std::fprintf(stderr, "kvnet listening on 127.0.0.1:%d\n", port);
 
     std::vector<kvnet::Event> events;
