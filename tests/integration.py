@@ -62,6 +62,15 @@ class KvnetTest(unittest.TestCase):
             s.sendall(b"GET absent\r\nSET neg -1\r\nGET neg\r\n")
             self.assertEqual(read_lines(s, 3), ["*-1", "+OK", "$-1"])
 
+    def test_info_reports_no_key_limit_by_default(self):
+        # This server was started without --maxkeys, so nothing may be evicted.
+        with connect() as s:
+            s.sendall(b"SET nolimit1 a\r\nSET nolimit2 b\r\nINFO\r\n")
+            replies = read_lines(s, 3)
+            self.assertEqual(replies[:2], ["+OK", "+OK"])
+            self.assertIn("maxkeys=0", replies[2])
+            self.assertIn("evicted=0", replies[2])
+
     def test_pipelined_requests(self):
         with connect() as s:
             s.sendall(b"SET a 1\r\nSET b 2\r\nDEL a\r\nGET b\r\n")
@@ -218,6 +227,67 @@ class ConnectionLimitTest(unittest.TestCase):
                     s.close()
                 except OSError:
                     pass
+
+
+class LruEvictionTest(unittest.TestCase):
+    """Runs its own server with a two key limit, so eviction is easy to reach."""
+
+    PORT = PORT + 2
+    MAXKEYS = 2
+
+    @classmethod
+    def setUpClass(cls):
+        cls.proc = subprocess.Popen(
+            [BIN, str(cls.PORT), "--maxkeys=" + str(cls.MAXKEYS)],
+            stderr=subprocess.DEVNULL,
+        )
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", cls.PORT), timeout=3).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("key limited server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=5)
+
+    @staticmethod
+    def evicted_count(line):
+        for field in line.lstrip("+").split():
+            name, _, value = field.partition("=")
+            if name == "evicted":
+                return int(value)
+        raise AssertionError("no evicted field in: " + line)
+
+    def test_least_recently_used_key_is_evicted_over_tcp(self):
+        with socket.create_connection(("127.0.0.1", self.PORT), timeout=3) as s:
+            # Fill the store with k1 and k2, then read k1 so that k2 becomes the
+            # least recently used. The tests in this class share one server, so
+            # take the eviction count after filling, not from zero.
+            s.sendall(b"SET k1 v1\r\nSET k2 v2\r\nGET k1\r\nINFO\r\n")
+            filled = read_lines(s, 4)
+            self.assertEqual(filled[:3], ["+OK", "+OK", "$v1"])
+            before = self.evicted_count(filled[3])
+
+            # Writing a third key evicts exactly one, and it is k2, not k1.
+            s.sendall(b"SET k3 v3\r\nINFO\r\nGET k2\r\nGET k1\r\nGET k3\r\n")
+            replies = read_lines(s, 5)
+            self.assertEqual(replies[0], "+OK")
+            self.assertIn("keys=2 maxkeys=2", replies[1])
+            self.assertEqual(self.evicted_count(replies[1]), before + 1)
+            self.assertEqual(replies[2:], ["*-1", "$v1", "$v3"])
+
+    def test_eviction_state_is_shared_across_connections(self):
+        # The store belongs to the server, not to a connection.
+        with socket.create_connection(("127.0.0.1", self.PORT), timeout=3) as a:
+            a.sendall(b"SET shared1 x\r\nSET shared2 y\r\n")
+            self.assertEqual(read_lines(a, 2), ["+OK", "+OK"])
+        with socket.create_connection(("127.0.0.1", self.PORT), timeout=3) as b:
+            b.sendall(b"SET shared3 z\r\nGET shared1\r\nGET shared3\r\n")
+            self.assertEqual(read_lines(b, 3), ["+OK", "*-1", "$z"])
 
 
 if __name__ == "__main__":

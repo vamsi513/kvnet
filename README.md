@@ -20,6 +20,7 @@ One request per line, terminated by `\n` or `\r\n`. Replies end in `\r\n`.
 | `GET key` | `$value`, or `*-1` if the key is missing |
 | `DEL key` | `:1` if deleted, `:0` if absent |
 | `INCR key` | `:n` after incrementing; a missing key starts at 0 |
+| `INFO` | `+keys=N maxkeys=N evicted=N` |
 | anything invalid | `-ERR message` |
 
 ## Design
@@ -48,6 +49,51 @@ One request per line, terminated by `\n` or `\r\n`. Replies end in `\r\n`.
 - `bench/kvbench.c`: opens N connections (one thread each), sends alternating
   `SET` and `GET` requests one at a time, and reports throughput and latency
   percentiles.
+
+## Key limit and LRU eviction
+
+By default the store is unbounded and nothing is ever evicted. Starting the
+server with `--maxkeys=N` sets a limit of N keys, and once the store holds N
+keys, writing a key that is not already there evicts the least recently used
+one first.
+
+```
+build/kvnet-server 7379 --maxkeys=100000
+```
+
+Behavior:
+
+- Recency is per key, not per request. `GET`, `SET` and `INCR` all count as
+  using the key they name, and move it to the most recently used end.
+- Looking up a key that is not there, such as a `GET` miss, changes no order
+  and evicts nothing.
+- Updating a key that already exists never evicts, because the key count does
+  not change. Only writing a new key can evict.
+- A write evicts at most one key, so the store never holds more than N keys.
+- `DEL` removes a key from the order without counting as use.
+- `INFO` reports the current key count, the configured limit, and how many keys
+  have been evicted since the server started. With no limit set, `maxkeys=0`
+  and `evicted` stays at 0.
+
+How it works: an `unordered_map` from key to entry, where each entry carries the
+value and two list pointers, forming an intrusive doubly linked list ordered by
+recency. The links live in the entry itself rather than in separate list nodes,
+so there is one allocation per key, and `GET`, `SET` and `DEL` each do a hash
+lookup plus a few pointer writes. `unordered_map` keeps pointers to its elements
+valid across rehashing, which is what makes it safe for the list to point at
+entries that live in the map.
+
+Limits:
+
+- The limit counts keys, not bytes. A key holding a large value counts the same
+  as a key holding one byte, so this bounds the number of entries rather than
+  memory used.
+- The recency order is exact rather than approximated by sampling, which costs
+  a few pointer writes on every read.
+- Evictions are counted since server start and are not persisted, like
+  everything else in the store.
+- Nothing is evicted in the background. Eviction happens only on a write, so a
+  store sitting at its limit with no writes keeps every key it has.
 
 ## Build and test
 
@@ -102,7 +148,8 @@ any other server, and they will differ on other hardware.
 
 - Single thread, so one slow command delays every client.
 - Linux and macOS only. There is no Windows backend.
-- Data lives in memory only. No persistence, expiry, or eviction.
+- Data lives in memory only. No persistence and no expiry. Eviction happens
+  only when `--maxkeys` is set, and only on a write.
 - Binds to 127.0.0.1 only. No authentication and no TLS.
 - Values cannot contain newlines, and cannot be empty, since `SET key` with no
   value is rejected as a usage error. The protocol is not Redis compatible.
